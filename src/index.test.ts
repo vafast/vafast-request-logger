@@ -1082,3 +1082,28 @@ describe('日志采样 (sampleRate)', () => {
     expect(logs.length).toBe(5)
   })
 })
+
+it('records a rejected upload without invoking downstream middleware', async () => {
+  const { VafastError } = await import('vafast')
+  const tasks: Promise<void>[] = []
+  const sink = vi.fn(async (_url: unknown, _opts: RequestInit) => new Response('ok'))
+  vi.stubGlobal('fetch', sink)
+  try {
+    const req = new Request('http://localhost/large', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    })
+    vi.spyOn(req, 'clone').mockImplementation(() => {
+      throw new VafastError('Payload Too Large', { status: 413 })
+    })
+    const mw = requestLogger({ url: 'http://localhost/log', service: 'test',
+      waitUntil: (task) => tasks.push(task), stdout: { enabled: false } })
+    const next = vi.fn(async () => new Response('unexpected'))
+    expect((await mw(req, next)).status).toBe(413)
+    expect(next).not.toHaveBeenCalled()
+    await Promise.all(tasks)
+    expect(sink).toHaveBeenCalledOnce()
+    expect(JSON.parse(String(sink.mock.calls[0][1].body))).toMatchObject({ status: 413, body: null })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

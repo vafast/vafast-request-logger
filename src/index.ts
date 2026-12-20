@@ -20,7 +20,7 @@
  * }))
  * ```
  */
-import { defineMiddleware, getRoute } from 'vafast'
+import { defineMiddleware, getRouteRegistry, VafastError, type RouteMeta } from 'vafast'
 import { sanitize, sanitizeHeaders, type SanitizeConfig } from './sanitize'
 
 // ============ Types ============
@@ -110,6 +110,8 @@ type ContextGetter = (
 
 /** 请求日志配置 */
 export interface RequestLoggerOptions {
+  /** 在 Worker 上将异步日志交给当前请求的执行上下文。 */
+  waitUntil?: (task: Promise<void>, req: Request) => void
   /** 日志服务 URL */
   url: string
   /** 服务标识（如 auth-server、ones-server） */
@@ -298,7 +300,7 @@ export function requestLogger(options: RequestLoggerOptions) {
 
     // 这些判断必须发生在读取 body 前，避免无日志路由产生额外开销。
     if (isPathExcluded(path, excludePaths)) return next()
-    if (shouldSkipLog(req.method, path)) return next()
+    if (shouldSkipLog(req, path)) return next()
 
     // 日志采样：随机跳过部分请求
     if (sampleRate < 1 && Math.random() > sampleRate) {
@@ -309,10 +311,14 @@ export function requestLogger(options: RequestLoggerOptions) {
     // 否则路由/框架消费 body 后，日志侧只能读到空 body。
     const requestBody = await parseRequestBody(req)
     const startTime = Date.now()
-    const response = await next()
+    // Keep the 413 audit record without entering authentication or the handler.
+    const rejected = requestBody instanceof VafastError
+    const response = rejected
+      ? Response.json({ code: 413, message: 'Payload Too Large' }, { status: 413 })
+      : await next()
 
     // 异步记录日志，不阻塞响应
-    recordLog(req, response, startTime, {
+    const task = recordLog(req, response, startTime, {
       url,
       service,
       headers,
@@ -326,10 +332,15 @@ export function requestLogger(options: RequestLoggerOptions) {
       getAppId,
       getUserId,
       getAuthType,
-      requestBody,
+      requestBody: rejected ? null : requestBody,
     }).catch(() => {
       // 错误已在 recordLog 内部处理，这里静默忽略
     })
+    try {
+      options.waitUntil?.(task, req)
+    } catch {
+      // A closed execution context must not replace the business response.
+    }
 
     return response
   })
@@ -358,9 +369,16 @@ interface RecordLogOptions {
 }
 
 /** 检查路由是否配置了 log: false */
-function shouldSkipLog(method: string, path: string): boolean {
+// Older Vafast releases expose only exact template lookup.
+const registryFor: (req: Request) => {
+  get(method: string, path: string): RouteMeta | undefined
+  resolve?(method: string, path: string): RouteMeta | undefined
+} = getRouteRegistry
+
+function shouldSkipLog(req: Request, path: string): boolean {
   try {
-    const route = getRoute<{ log?: boolean }>(method, path)
+    const registry = registryFor(req)
+    const route = registry.resolve ? registry.resolve(req.method, path) : registry.get(req.method, path)
     return route?.log === false
   } catch {
     return false
@@ -398,7 +416,7 @@ async function fetchWithTimeout(
 
 /** 从请求中提取客户端 IP */
 function getClientIp(req: Request): string | undefined {
-  // 按优先级尝试获取真实 IP
+  if ('ip' in req && typeof req.ip === 'string') return req.ip || undefined
   const forwarded = req.headers.get('x-forwarded-for')
   if (forwarded) {
     // X-Forwarded-For 可能包含多个 IP，第一个是客户端真实 IP
@@ -449,7 +467,9 @@ function getUserIdFromHeaders(headers: Record<string, string>): string | undefin
     const parts = token.split('.')
     if (parts.length !== 3) return undefined
 
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString())
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0))
+    const payload = JSON.parse(new TextDecoder().decode(bytes))
     return payload.sub || payload.userId || payload.id || undefined
   }
   catch {
@@ -514,7 +534,9 @@ async function parseRequestBody(req: Request): Promise<unknown> {
       return await req.clone().text()
     }
   }
-  catch {
+  catch (error) {
+    // HTTP rejection ends dispatch. Syntax errors still belong to the route parser.
+    if (error instanceof VafastError && error.status === 413) return error
     // 忽略解析错误（如空 body、无效 JSON、无效表单等）
   }
 
